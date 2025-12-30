@@ -1,0 +1,251 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: AWS LambdaからRDS Aurora Serverless v2 (PostgreSQL) へアクセスするためのインフラ構成
+
+Parameters:
+  VpcCidr:
+    Type: String
+    Default: 10.0.0.0/16
+    Description: VPCのCIDRブロック
+
+  PrivateSubnet1Cidr:
+    Type: String
+    Default: 10.0.1.0/24
+    Description: プライベートサブネット1のCIDRブロック
+
+  PrivateSubnet2Cidr:
+    Type: String
+    Default: 10.0.2.0/24
+    Description: プライベートサブネット2のCIDRブロック
+
+  DBUsername:
+    Type: String
+    Default: dbmaster
+    Description: データベースのマスターユーザー名
+
+  DBPassword:
+    Type: String
+    NoEcho: true
+    Description: データベースのマスターパスワード
+
+Resources:
+  # --- 1. Networking (VPC, Subnets, Security Groups は MySQL版と共通の構成) ---
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: Lambda-RDS-VPC
+
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PrivateSubnet1Cidr
+      AvailabilityZone: !Select [ 0, !GetAZs '' ]
+      Tags:
+        - Key: Name
+          Value: PrivateSubnet-1
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PrivateSubnet2Cidr
+      AvailabilityZone: !Select [ 1, !GetAZs '' ]
+      Tags:
+        - Key: Name
+          Value: PrivateSubnet-2
+
+  RDSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      VpcId: !Ref VPC
+      GroupDescription: Allow inbound traffic to RDS from Lambda SG
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432 # PostgreSQLの標準ポートに変更
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref LambdaSecurityGroup
+
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      VpcId: !Ref VPC
+      GroupDescription: Allow outbound traffic from Lambda to RDS
+      Tags:
+        - Key: Name
+          Value: Lambda-SG
+
+  # --- 2. Secrets Manager (RDS Credentials) ---
+  DatabaseSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: RDS master user credentials
+      Name: !Sub "${AWS::StackName}-RDSCredentials"
+      SecretString: !Sub '{"username":"${DBUsername}","password":"${DBPassword}"}'
+
+  # --- 3. Aurora Serverless v2 Cluster (PostgreSQL 互換) ---
+  AuroraCluster:
+    Type: AWS::RDS::DBCluster
+    Properties:
+      Engine: aurora-postgresql # エンジンをpostgresqlに変更
+      EngineMode: serverless
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      MasterUsername: !Ref DBUsername
+      MasterUserPassword: !Ref DBPassword
+      VpcSecurityGroupIds:
+        - !GetAtt RDSSecurityGroup.GroupId
+      ScalingConfiguration:
+        AutoPause: false
+        MinCapacity: 0.5
+        MaxCapacity: 16
+      Tags:
+        - Key: Name
+          Value: AuroraServerlessCluster-PostgreSQL
+
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Subnet group for Aurora
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+      Tags:
+        - Key: Name
+          Value: AuroraSubnetGroup
+
+  # --- 4. Lambda Role and Function (PostgreSQL対応コード) ---
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: LambdaAccessPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref DatabaseSecret
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/*:log-stream:*
+
+  RDSAccessLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-RDSAccessFunction"
+      Runtime: python3.11
+      Handler: index.lambda_handler
+      Timeout: 30
+      MemorySize: 256
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Environment:
+        Variables:
+          SECRET_ARN: !Ref DatabaseSecret
+          DB_CLUSTER_ENDPOINT: !GetAtt AuroraCluster.Endpoint.Address
+          DB_PORT: "5432" # 環境変数にポートも追加
+      Code:
+        ZipFile: |
+          import json
+          import os
+          import logging
+          import boto3
+          import psycopg2 # PostgreSQL用ライブラリに変更 (Lambda Layerで必要)
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          SECRET_ARN = os.environ['SECRET_ARN']
+          DB_CLUSTER_ENDPOINT = os.environ['DB_CLUSTER_ENDPOINT']
+          DB_PORT = os.environ['DB_PORT']
+
+          # Secrets Managerから認証情報を取得する関数
+          def get_secret():
+              secretsmanager = boto3.client('secretsmanager')
+              try:
+                  get_secret_value_response = secretsmanager.get_secret_value(SecretId=SECRET_ARN)
+              except Exception as e:
+                  logger.error(f"Error retrieving secret: {e}")
+                  raise e
+              
+              if 'SecretString' in get_secret_value_response:
+                  return json.loads(get_secret_value_response['SecretString'])
+              else:
+                  raise Exception("Secret string not found")
+
+          def lambda_handler(event, context):
+              secret = get_secret()
+              
+              user = secret['username']
+              password = secret['password']
+              host = DB_CLUSTER_ENDPOINT
+              database = "postgres" # PostgreSQLのデフォルトDB名
+
+              conn = None
+              try:
+                  # データベースに接続
+                  conn = psycopg2.connect(
+                      host=host, 
+                      user=user, 
+                      password=password, 
+                      database=database, 
+                      port=DB_PORT, 
+                      connect_timeout=5
+                  )
+                  
+                  # カーソルを作成し、データを取得するSQLを実行
+                  with conn.cursor() as cursor:
+                      # ★テーブルが存在しない場合は先に手動で作成してください (例: CREATE TABLE users (id serial primary key, name text))
+                      sql = "SELECT id, name FROM users LIMIT 10" 
+                      cursor.execute(sql)
+                      result = cursor.fetchall()
+                      
+                      logger.info(f"Query Result: {result}")
+                      
+                      return {
+                          'statusCode': 200,
+                          'body': json.dumps({'message': 'Successfully retrieved data', 'data': result}, default=str)
+                      }
+                      
+              except Exception as e:
+                  logger.error(f"Error accessing RDS: {e}")
+                  return {
+                      'statusCode': 500,
+                      'body': json.dumps({'error': str(e)})
+                  }
+              finally:
+                  if conn:
+                      conn.close()
+
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+        SubnetIds:
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
+
+Outputs:
+  AuroraClusterEndpoint:
+    Description: Aurora Cluster Endpoint Address
+    Value: !GetAtt AuroraCluster.Endpoint.Address
+    Export:
+      Name: !Sub "${AWS::StackName}-AuroraEndpoint"
+  LambdaFunctionName:
+    Description: Lambda Function Name
+    Value: !Ref RDSAccessLambda

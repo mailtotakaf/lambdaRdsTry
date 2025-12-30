@@ -1,0 +1,208 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: LambdaからRDS Aurora Serverless v2 (PostgreSQL) へアクセスするための3AZインフラ構成
+
+Parameters:
+  VpcCidr:
+    Type: String
+    Default: 10.0.0.0/16
+    Description: VPCのCIDRブロック
+
+  PrivateSubnet1Cidr:
+    Type: String
+    Default: 10.0.1.0/24
+    Description: プライベートサブネット1のCIDRブロック (AZ 1)
+
+  PrivateSubnet2Cidr:
+    Type: String
+    Default: 10.0.2.0/24
+    Description: プライベートサブネット2のCIDRブロック (AZ 2)
+
+  PrivateSubnet3Cidr:
+    Type: String
+    Default: 10.0.3.0/24
+    Description: プライベートサブネット3のCIDRブロック (AZ 3)
+
+  DBUsername:
+    Type: String
+    Default: dbmaster
+    Description: データベースのマスターユーザー名
+
+  DBPassword:
+    Type: String
+    NoEcho: true
+    Description: データベースのマスターパスワード (RDS要件: 8文字以上、4種中3種以上の文字を含むこと)
+
+Resources:
+  # --- 1. Networking (VPC and 3 Subnets) ---
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: Lambda-RDS-VPC
+
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PrivateSubnet1Cidr
+      AvailabilityZone: !Select [ 0, !GetAZs '' ]
+      Tags:
+        - Key: Name
+          Value: PrivateSubnet-1
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PrivateSubnet2Cidr
+      AvailabilityZone: !Select [ 1, !GetAZs '' ]
+      Tags:
+        - Key: Name
+          Value: PrivateSubnet-2
+
+  PrivateSubnet3: # 3つ目のサブネットを追加
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PrivateSubnet3Cidr
+      AvailabilityZone: !Select [ 2, !GetAZs '' ]
+      Tags:
+        - Key: Name
+          Value: PrivateSubnet-3
+
+  # --- 2. Security Groups ---
+  RDSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      VpcId: !Ref VPC
+      GroupDescription: Allow inbound traffic to RDS from Lambda SG
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432 # PostgreSQLの標準ポート
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref LambdaSecurityGroup
+
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      VpcId: !Ref VPC
+      GroupDescription: Allow outbound traffic from Lambda to RDS
+      Tags:
+        - Key: Name
+          Value: Lambda-SG
+
+  # --- 3. Secrets Manager (RDS Credentials) ---
+  DatabaseSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: RDS master user credentials
+      Name: !Sub "${AWS::StackName}-RDSCredentials"
+      SecretString: !Sub '{"username":"${DBUsername}","password":"${DBPassword}"}'
+
+  # --- 4. Aurora Serverless v2 Cluster (PostgreSQL 互換) ---
+  AuroraCluster:
+    Type: AWS::RDS::DBCluster
+    Properties:
+      Engine: aurora-postgresql
+      EngineMode: serverless
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      MasterUsername: !Ref DBUsername
+      MasterUserPassword: !Ref DBPassword
+      VpcSecurityGroupIds:
+        - !GetAtt RDSSecurityGroup.GroupId
+      ScalingConfiguration:
+        AutoPause: false
+        MinCapacity: 0.5
+        MaxCapacity: 16
+      Tags:
+        - Key: Name
+          Value: AuroraServerlessCluster-PostgreSQL
+
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Subnet group for Aurora
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+        - !Ref PrivateSubnet3 # 3つ目のサブネットを追加
+      Tags:
+        - Key: Name
+          Value: AuroraSubnetGroup
+
+  # --- 5. Lambda Role and Function (最小コード) ---
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole # VPC接続に必要なポリシー
+      Policies:
+        - PolicyName: LambdaAccessPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue # Secrets Managerからの認証情報取得
+                Resource: !Ref DatabaseSecret
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/*:log-stream:*
+
+  RDSAccessLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-RDSAccessFunction"
+      Runtime: python3.11
+      Handler: index.lambda_handler
+      Timeout: 30
+      MemorySize: 256
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Environment:
+        Variables:
+          SECRET_ARN: !Ref DatabaseSecret
+          DB_CLUSTER_ENDPOINT: !GetAtt AuroraCluster.Endpoint.Address
+          DB_PORT: "5432"
+      Code:
+        ZipFile: |
+          import json
+          import os
+          # 外部ライブラリ (psycopg2) のインポートはデプロイ後に Layer で行います。
+          # ここは検証を通すための最小限のコードです。
+          def lambda_handler(event, context):
+              return {
+                  'statusCode': 200,
+                  'body': json.dumps({'message': 'Deployment successful placeholder.'})
+              }
+
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+        SubnetIds:
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
+          - !Ref PrivateSubnet3 # 3つ目のサブネットを追加
+
+Outputs:
+  AuroraClusterEndpoint:
+    Description: Aurora Cluster Endpoint Address
+    Value: !GetAtt AuroraCluster.Endpoint.Address
+    Export:
+      Name: !Sub "${AWS::StackName}-AuroraEndpoint"
+  LambdaFunctionName:
+    Description: Lambda Function Name
+    Value: !Ref RDSAccessLambda
